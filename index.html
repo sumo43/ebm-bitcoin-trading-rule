@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>BTC Trading EBM – Fake Live Feed</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>
+    body {
+      margin: 0;
+      padding: 0;
+      background: radial-gradient(circle at top, #101628 0%, #050712 60%, #02030a 100%);
+      color: #f5f5f5;
+      font-family: "Courier New", monospace;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+    }
+    #app {
+      background: rgba(9, 12, 25, 0.95);
+      border-radius: 12px;
+      box-shadow: 0 0 40px rgba(255, 215, 0, 0.15);
+      padding: 20px;
+      max-width: 1000px;
+      width: 95%;
+      display: grid;
+      grid-template-columns: 2fr 1fr;
+      gap: 20px;
+    }
+    #chartContainer {
+      position: relative;
+    }
+    canvas {
+      background: linear-gradient(180deg, #050712 0%, #131728 100%);
+      border-radius: 8px;
+      box-shadow: inset 0 0 20px rgba(0, 0, 0, 0.5);
+    }
+    #hud {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .panel {
+      background: rgba(5, 7, 18, 0.9);
+      border-radius: 8px;
+      padding: 12px 14px;
+      border: 1px solid rgba(255, 215, 0, 0.2);
+    }
+    .label {
+      font-size: 12px;
+      color: #8899cc;
+      text-transform: uppercase;
+      letter-spacing: 1px;
+    }
+    .value {
+      font-size: 18px;
+      margin-top: 4px;
+    }
+    .value strong {
+      font-size: 22px;
+    }
+    .pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      border: 1px solid;
+      margin-left: 4px;
+    }
+    .pill.buy {
+      color: #00e676;
+      border-color: #00e676;
+    }
+    .pill.sell {
+      color: #ff5252;
+      border-color: #ff5252;
+    }
+    .pill.flat {
+      color: #ffd54f;
+      border-color: #ffd54f;
+    }
+    #betaControl input {
+      width: 100%;
+    }
+    #status {
+      font-size: 11px;
+      color: #999;
+      margin-top: 6px;
+    }
+    a {
+      color: #ffd700;
+      text-decoration: none;
+    }
+    a:hover {
+      text-decoration: underline;
+    }
+    @media (max-width: 800px) {
+      #app {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div id="chartContainer">
+      <canvas id="btcCanvas" width="640" height="360"></canvas>
+    </div>
+
+    <div id="hud">
+      <div class="panel">
+        <div class="label">BTC / USD (Fake Live Feed)</div>
+        <div class="value" id="priceValue">$--</div>
+        <div id="status">Connecting to EBM backend…</div>
+      </div>
+
+      <div class="panel">
+        <div class="label">EBM Trading View</div>
+        <div class="value" id="actionValue">
+          Action: <strong>---</strong>
+        </div>
+        <div style="margin-top: 6px; font-size: 13px;">
+          Next 1s: <span id="probUp">p(up)=--</span>,
+          <span id="probDown">p(down)=--</span>
+        </div>
+      </div>
+
+      <div class="panel" id="betaControl">
+        <div class="label">Inverse Temperature β (Risk Aversion)</div>
+        <input
+          id="betaSlider"
+          type="range"
+          min="0.3"
+          max="3.0"
+          step="0.1"
+          value="1.0"
+        />
+        <div class="value">
+          β = <span id="betaValue">1.0</span>
+        </div>
+        <div style="font-size: 11px; margin-top: 4px;">
+          Higher β → sharper preferences (more confident bets). Lower β → more
+          diffuse probabilities.
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="label">About</div>
+        <div style="font-size: 12px; margin-top: 4px;">
+          This is a <strong>toy Energy-Based Model (Ising)</strong> over
+          future <code>price direction</code> for BTC.<br />
+          Variables:
+          <ul style="margin-top: 4px; padding-left: 16px;">
+            <li><code>s_t ∈ {-1,+1}</code> – sign of price move at second t</li>
+            <li>Temporal edges enforce trend persistence / mean reversion</li>
+            <li>Biases depend on momentum + volatility + drift</li>
+          </ul>
+          Backend: <a href="#">THRML</a> (IsingEBM) on <code>/predict</code>.<br />
+          Not financial advice – just a visualization.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById("btcCanvas");
+    const ctx = canvas.getContext("2d");
+
+    const priceValueEl = document.getElementById("priceValue");
+    const actionValueEl = document.getElementById("actionValue");
+    const probUpEl = document.getElementById("probUp");
+    const probDownEl = document.getElementById("probDown");
+    const statusEl = document.getElementById("status");
+    const betaSlider = document.getElementById("betaSlider");
+    const betaValueEl = document.getElementById("betaValue");
+
+    const MAX_HISTORY = 60; // 60 seconds of fake history
+    const TIME_STEPS = 30;  // 30s into the future
+    let prices = [];
+    let predictedFan = []; // array of price paths from EBM
+    let meanPath = [];
+    let currentAction = "WAIT";
+    let probUp = null;
+    let probDown = null;
+    let backendHealthy = false;
+
+    function initPrices() {
+      const start = 62000;
+      prices = [];
+      let p = start;
+      for (let i = 0; i < MAX_HISTORY; i++) {
+        p = p * (1 + (Math.random() - 0.5) * 0.0007);
+        prices.push(p);
+      }
+    }
+
+    function estimateVol(history) {
+      if (history.length < 2) return 0.01;
+      const returns = [];
+      for (let i = 1; i < history.length; i++) {
+        const r = (history[i] - history[i - 1]) / history[i - 1];
+        returns.push(r);
+      }
+      const mean =
+        returns.reduce((acc, x) => acc + x, 0) / Math.max(returns.length, 1);
+      const varr =
+        returns.reduce((acc, x) => acc + (x - mean) * (x - mean), 0) /
+        Math.max(returns.length, 1);
+      return Math.sqrt(varr) || 0.01;
+    }
+
+    async function pingBackend() {
+      try {
+        const res = await fetch("http://localhost:5002/health");
+        if (res.ok) {
+          backendHealthy = true;
+          statusEl.textContent = "EBM backend connected (localhost:5002)";
+        } else {
+          backendHealthy = false;
+          statusEl.textContent = "EBM backend not responding – JS-only mode";
+        }
+      } catch (e) {
+        backendHealthy = false;
+        statusEl.textContent = "EBM backend not responding – JS-only mode";
+      }
+    }
+
+    async function queryEBM(latestPrice) {
+      if (!backendHealthy) {
+        return;
+      }
+      const vol = estimateVol(prices);
+      const beta = Number(betaSlider.value);
+      try {
+        const res = await fetch("http://localhost:5002/predict", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            price: latestPrice,
+            history: prices,
+            volatility: vol,
+            beta: beta,
+          }),
+        });
+        if (!res.ok) throw new Error("EBM error");
+        const data = await res.json();
+        if (data.status !== "success") throw new Error(data.message || "EBM error");
+
+        predictedFan = data.paths || [];
+        meanPath = data.mean_path || [];
+        probUp = data.prob_up;
+        probDown = data.prob_down;
+        currentAction = data.action || "WAIT";
+
+        // update HUD
+        probUpEl.textContent = `p(up)=${probUp.toFixed(2)}`;
+        probDownEl.textContent = `p(down)=${probDown.toFixed(2)}`;
+        const pillClass =
+          currentAction === "BUY"
+            ? "buy"
+            : currentAction === "SELL"
+            ? "sell"
+            : "flat";
+        actionValueEl.innerHTML = `Action: <strong>${currentAction}</strong> <span class="pill ${pillClass}">${currentAction}</span>`;
+      } catch (e) {
+        console.log("EBM request failed", e);
+        statusEl.textContent = "EBM request failed – continuing fake feed";
+      }
+    }
+
+    function stepFakePrice() {
+      const last = prices[prices.length - 1];
+      const noise = (Math.random() - 0.5) * 0.0015;
+      const drift = 0.00015;
+      const next = last * (1 + drift + noise);
+      prices.push(next);
+      if (prices.length > MAX_HISTORY) prices.shift();
+      priceValueEl.textContent = `$${next.toFixed(2)}`;
+      return next;
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      // Determine bounds
+      const all = prices.slice();
+      meanPath.forEach((p) => all.push(p));
+      predictedFan.forEach((path) => path.forEach((p) => all.push(p)));
+      const minP = Math.min(...all) * 0.998;
+      const maxP = Math.max(...all) * 1.002;
+
+      const toX = (i, total) =>
+        (i / Math.max(total - 1, 1)) * (canvas.width * 0.9) + canvas.width * 0.05;
+      const toY = (p) =>
+        canvas.height -
+        ((p - minP) / Math.max(maxP - minP, 1e-6)) * (canvas.height * 0.8) -
+        canvas.height * 0.1;
+
+      // grid
+      ctx.strokeStyle = "rgba(255,255,255,0.08)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let i = 0; i <= 5; i++) {
+        const y =
+          canvas.height * 0.1 + (i / 5) * (canvas.height * 0.8);
+        ctx.moveTo(canvas.width * 0.05, y);
+        ctx.lineTo(canvas.width * 0.95, y);
+      }
+      ctx.stroke();
+
+      // price history line
+      ctx.strokeStyle = "#ffd54f";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      prices.forEach((p, i) => {
+        const x = toX(i, MAX_HISTORY + TIME_STEPS);
+        const y = toY(p);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      // fan of predicted paths
+      if (predictedFan && predictedFan.length > 0) {
+        predictedFan.forEach((path) => {
+          ctx.beginPath();
+          ctx.strokeStyle = "rgba(100, 181, 246, 0.18)";
+          ctx.lineWidth = 1;
+          path.forEach((p, i) => {
+            const x = toX(MAX_HISTORY - 1 + i, MAX_HISTORY + TIME_STEPS);
+            const y = toY(p);
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          });
+          ctx.stroke();
+        });
+      }
+
+      // mean path
+      if (meanPath && meanPath.length > 0) {
+        ctx.beginPath();
+        ctx.strokeStyle = "#42a5f5";
+        ctx.lineWidth = 2;
+        meanPath.forEach((p, i) => {
+          const x = toX(MAX_HISTORY - 1 + i, MAX_HISTORY + TIME_STEPS);
+          const y = toY(p);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      }
+
+      // annotate
+      ctx.fillStyle = "#8899cc";
+      ctx.font = "11px Courier New";
+      ctx.fillText("History", canvas.width * 0.08, canvas.height * 0.18);
+      ctx.fillText(
+        "EBM forecast",
+        canvas.width * 0.55,
+        canvas.height * 0.18
+      );
+
+      requestAnimationFrame(draw);
+    }
+
+    // Slider
+    betaSlider.addEventListener("input", () => {
+      betaValueEl.textContent = Number(betaSlider.value).toFixed(1);
+    });
+
+    // Main loop
+    initPrices();
+    pingBackend();
+    draw();
+
+
+    setInterval(async () => {
+      const latest = stepFakePrice();
+      await queryEBM(latest);
+    }, 1000);
+  </script>
+</body>
+</html>
+
